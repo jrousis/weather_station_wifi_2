@@ -48,6 +48,7 @@
 #define I2C_SDA              21
 #define I2C_SCL              22
 
+
 #define VOLTAGE_PIN 14
 // Μέγιστη τιμή που μπορεί να διαβάσει ο ADC (συνήθως 4095 για 12-bit)
 const int ADC_MAX = 2100; // 4095;
@@ -56,7 +57,7 @@ const float V_REF = 4.2F;
 // Λόγος διαιρέτη τάσης (470KΩ + 470KΩ)
 const float voltageDividerRatio = 4.2;
 
-const String soft_version = "1.0.5";
+const String soft_version = "2.0.3";
 const String station_name = "Vourvourou";
 const char* soft_ID = "Rousis Systems LTD\nWiFi_Weatherstation_2";
 const char* ssid = "rousis_hs";
@@ -87,6 +88,7 @@ float max_wind = 0;
 float min_wind = 0;
 float dir_wind = NAN;
 int wind_index = 0;
+int samples_number = 0;
 uint8_t errors = 0;
 int dir_index = 0;
 float last_wind = 0;
@@ -114,11 +116,13 @@ typedef struct
     float humi;
     float wind;
     float maxwind;
+	float minwind;
     float wdir;
     float rain;
     float pres;
     float alti;
     float bat;
+    int samples;
 
 } record_type;
 String STime;
@@ -282,6 +286,7 @@ void send_data_to_server(record_type record)
         "humi=" + String(record.humi) + "&" +
         "wind=" + String(record.wind) + "&" +
         "maxwind=" + String(record.maxwind) + "&" +
+        "minwind=" + String(record.minwind) + "&" +
         "wdir=" + String(record.wdir) + "&" +
         "rain=" + String(record.rain) + "&" +
         "pres=" + String(record.pres) + "&" +
@@ -291,7 +296,8 @@ void send_data_to_server(record_type record)
         "station=" + String(record.station) + "&" +
         "log_wind=" + log_wind + "&" +
         "log_wdir=" + log_wdir + "&" +
-        "local_IP=" + WiFi.localIP().toString() + "&"
+        "local_IP=" + WiFi.localIP().toString() + "&" +
+        "samples=" + String(record.samples) + "&" +
         "signal=" + String(record.signal) + "\r\n\r\n";
 
     // We now create a URI for the request
@@ -386,52 +392,97 @@ void setup() {
     esp32FOTA.printConfig();
     //-----------------------------------------------------------------------------------------------
     // Connect to Wi-Fi network with SSID and password
-
-	// Print the OPEN_HOT_SPOT pin state
-    Serial.println();
-	Serial.print("OPEN_HOT_SPOT pin state: "); 
-	Serial.println(digitalRead(OPEN_HOT_SPOT) == LOW ? "LOW" : "HIGH");
-
     ReadWiFiCrententials();
-    /*Serial.print("Connecting to ");
-    Serial.println(stored_ssid);
-    WiFi.begin(stored_ssid, stored_pass);
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(500);
-        Serial.print(".");
-    }*/
-    WiFi.mode(WIFI_MODE_STA);
-    WiFi.begin(stored_ssid.c_str(), stored_pass.c_str());
-    //WiFi.begin(ssid, password);
-    Serial.print("\n\nTry to connect to existing network");
 
-    esp_task_wdt_reset();
-    uint8_t timeout = 10;
+    // Print the OPEN_HOT_SPOT pin state
+    Serial.println();
+    Serial.print("OPEN_HOT_SPOT pin state: ");
+    Serial.println(digitalRead(OPEN_HOT_SPOT) == LOW ? "LOW" : "HIGH");
 
-    // Wait for connection, 5s timeout
-    do {
-        delay(500);
-        Serial.print(".");
-        timeout--;
-    } while (timeout && WiFi.status() != WL_CONNECTED);
-
-    esp_task_wdt_reset();
-    // not connected -> create hotspot
-    if (WiFi.status() != WL_CONNECTED) {
-        Serial.print("\n\nCreating hotspot");
+    // Check if OPEN_HOT_SPOT button is pressed at startup (LOW = pressed due to INPUT_PULLUP)
+    if (digitalRead(OPEN_HOT_SPOT) == LOW) {
+        // Button pressed at startup -> Create hotspot directly, skip WiFi connection
+        Serial.print("\n\nOPEN_HOT_SPOT LOW at startup - Creating hotspot directly");
 
         WiFi.mode(WIFI_AP);
         WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
         WiFi.softAP(ssid);
-        timeout = 5;
 
+        uint8_t timeout = 5;
         do {
             delay(500);
             Serial.print(".");
             timeout--;
         } while (timeout);
+
+        Serial.println("\nHotspot mode active. Access point ready.");
+        Serial.println("Connect to: ");
+        Serial.println(ssid);
+        Serial.print("IP address: ");
+        Serial.println(WiFi.softAPIP());
     }
+    else {
+        // Normal operation - try to connect to WiFi
+        WiFi.mode(WIFI_MODE_STA);
+        WiFi.begin(stored_ssid.c_str(), stored_pass.c_str());
+        Serial.print("\n\nTry to connect to existing network");
+
+        esp_task_wdt_reset();
+        uint8_t timeout = 10;
+
+        // Wait for connection, 5s timeout
+        do {
+            delay(500);
+            Serial.print(".");
+            timeout--;
+        } while (timeout && WiFi.status() != WL_CONNECTED);
+
+        esp_task_wdt_reset();
+
+        // Check if WiFi connection failed
+        if (WiFi.status() != WL_CONNECTED) {
+            // WiFi failed -> Go to sleep and retry later
+            Serial.println("\n\nWiFi connection failed. Going to deep sleep...");
+            pixels.setPixelColor(0, pixels.Color(200, 0, 0)); // Red = sleep due to WiFi failure
+            pixels.show();
+            delay(100);
+            Serial.flush();
+            esp_sleep_enable_timer_wakeup(TIME_TO_SLEEP * uS_TO_S_FACTOR);
+            esp_deep_sleep_start();
+        }
+    }
+
     esp_task_wdt_reset();
+
+    Serial.println("");
+    Serial.println("WiFi Initialise finished");
+    Serial.println("IP address: ");
+    Serial.println(WiFi.localIP());
+
+    //-----------------------------------------------------------------------------------------------
+    // AUTOMATIC FOTA CHECK - Check once at boot, disable WDT during update
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("Checking for firmware updates...");
+
+        // Disable watchdog during FOTA check and update
+        esp_task_wdt_delete(NULL);
+
+        bool updateNeeded = esp32FOTA.execHTTPcheck();
+        if (updateNeeded) {
+            Serial.println("Firmware update available! Updating...");
+            pixels.setPixelColor(0, pixels.Color(200, 100, 0)); // Orange during update
+            pixels.show();
+            esp32FOTA.execOTA(); // This will reboot if successful
+        }
+        else {
+            Serial.println("Firmware is up to date.");
+        }
+
+        // Re-enable watchdog after FOTA check
+        esp_task_wdt_add(NULL);
+        esp_task_wdt_reset();
+    }
+    //-----------------------------------------------------------------------------------------------
 
     Serial.println("");
     Serial.println("WiFi Initialise finished");
@@ -499,6 +550,17 @@ void setup() {
     pixels.setPixelColor(0, pixels.Color(200, 200, 200));
     pixels.show();
     interrupts();
+
+    // If is in hot spot mode loop forever and handle DNS requests
+    if (WiFi.getMode() == WIFI_AP) {
+        Serial.println("Hotspot mode active. Waiting for clients to connect...");
+        while (true) {
+            esp_task_wdt_reset();  // Reset watchdog timer
+            dnsServer.processNextRequest();
+            delay(10);
+        }
+    }
+
     // Configure the wake up source as timer wake up  
     esp_sleep_enable_timer_wakeup(TIME_TO_SLEEP * uS_TO_S_FACTOR);
 }
@@ -507,7 +569,7 @@ void setup() {
 void loop() {
     esp_task_wdt_reset();
     dnsServer.processNextRequest();
-    esp32FOTA.handle();
+    // REMOVED: esp32FOTA.handle();
     // Check for a new version of the firmware
 
     /*Serial.println();
@@ -658,6 +720,7 @@ void loop() {
         record.humi = humidity;
         record.wind = avg_wind;
         record.maxwind = max_wind;
+		record.minwind = min_wind;
         record.wdir = dir_wind;
         record.rain = 0;
         record.pres = press;
@@ -666,9 +729,11 @@ void loop() {
         record.version = soft_version;
         record.signal = signal;
         record.station = station_name;
+        record.samples = samples_number;
         send_data_to_server(record);        
 
-        if (SOLAR_PANEL && last_upload)
+
+        if (WiFi.getMode() != WIFI_AP && last_upload)  //if (SOLAR_PANEL && last_upload)
         {
             delay(100);
             Serial.println("Going to sleep first try");
@@ -683,6 +748,9 @@ void loop() {
             Serial.println("Imposimble to sleep...");
         }
 
+		Serial.println();
+		Serial.println("Din't sleep, continue working...");
+		Serial.println("Is in Hotspot mode? " + String(WiFi.getMode() == WIFI_AP ? "Yes" : "No"));
         last_upload = get_epoch_time();
     }
 }
@@ -723,20 +791,21 @@ void reconnect() {
 //calculate the average and max wind speed and direction
 void calculate_wind() {
 
-    uint8_t cnt = 0;
-    errors = 0;
-    // Check for max and clear the spike errors
-    while (check_max() == false)
-    {
-        cnt++;
-        if (cnt > 50)
-        {
-            //exit while
-            break;
-        }
-    }
+    //uint8_t cnt = 0;
+    //errors = 0;
+    //// Check for max and clear the spike errors
+    //while (check_max() == false)
+    //{
+    //    cnt++;
+    //    if (cnt > 50)
+    //    {
+    //        //exit while
+    //        break;
+    //    }
+    //}
 
     Serial.print("Calculating wind samples: "); Serial.println(wind_index);
+	samples_number = wind_index;
     //print the wdir records
     log_wind = ""; log_wdir = "";
     for (int i = 0; i < wind_index; i++) {
@@ -749,7 +818,7 @@ void calculate_wind() {
 
     log_wdir += " // errors: " + String(errors) + "  // wind_samples: " + String(wind_index);
 
-    float sum_wind = 0;
+    /*float sum_wind = 0;
     float sum_dir = 0;
     max_wind = 0;
     for (int i = 0; i < wind_index; i++) {
@@ -758,14 +827,16 @@ void calculate_wind() {
     }
 
     avg_wind = sum_wind / wind_index;
-    wind_index = 0;
+    wind_index = 0;*/
+
+    filterWindData();
 
     dir_wind = calculateAverageWindDirection(wdir_records, dir_index);
     dir_index = 0;
 
-    Serial.print("Average wind: "); Serial.print(avg_wind); Serial.println(" kts");
+    /*Serial.print("Average wind: "); Serial.print(avg_wind); Serial.println(" kts");
     Serial.print("Max wind: "); Serial.print(max_wind); Serial.println(" kts");
-    Serial.print("Average direction: "); Serial.print(dir_wind); Serial.println("°");
+    Serial.print("Average direction: "); Serial.print(dir_wind); Serial.println("°");*/
 
     // Update the GUI status with the current time and the latest values
     // Sepparete the values with a break line
@@ -784,7 +855,8 @@ void calculate_wind() {
 // Function to calculate the average wind direction
 float calculateAverageWindDirection(float directions[], int numSamples) {
     float sumX = 0.0, sumY = 0.0;
-
+    if (numSamples == 0)
+        return NAN;
     // Convert each direction degree to its x and y components
     for (int i = 0; i < numSamples; ++i) {
         sumX += cos(directions[i] * M_PI / 180.0); // Convert degrees to radians
@@ -989,16 +1061,16 @@ void printLocalTime() {
 
 //IQR (Interquartile Range) 
 void filterWindData() {
-    float sorted[WIND_SAMPLES];
-    memcpy(sorted, wind_records, sizeof(wind_records));
+    float sorted[samples_number];
+    memcpy(sorted, wind_records, samples_number * sizeof(float));
 
     // Ταξινόμηση δεδομένων
-    sortArray(sorted, WIND_SAMPLES);
+    sortArray(sorted, samples_number);
 
     // Εύρεση Q1, Q3 και IQR
-    int mid = WIND_SAMPLES / 2;
+    int mid = samples_number / 2;
     float Q1 = getMedian(sorted, mid);
-    float Q3 = getMedian(sorted + mid + (WIND_SAMPLES % 2 == 0 ? 0 : 1), mid);
+    float Q3 = getMedian(sorted + mid + (samples_number % 2 == 0 ? 0 : 1), mid);
     float IQR = Q3 - Q1;
 
     float lowerBound = Q1 - 1.5 * IQR;
@@ -1011,9 +1083,9 @@ void filterWindData() {
     Serial.print("Upper Bound: "); Serial.println(upperBound);
 
     // Δημιουργία νέου πίνακα με τις φιλτραρισμένες τιμές
-    float filtered[WIND_SAMPLES];
+    float filtered[samples_number];
     int count = 0;
-    for (int i = 0; i < WIND_SAMPLES; i++) {
+    for (int i = 0; i < samples_number; i++) {
         if (wind_records[i] >= lowerBound && wind_records[i] <= upperBound) {
             filtered[count++] = wind_records[i];
         }
@@ -1032,7 +1104,7 @@ void filterWindData() {
     avg_wind = count > 0 ? sum / count : 0;
     min_wind = Q1;
 
-
+    Serial.println();
     Serial.print("Filtered Count: "); Serial.println(count);
     Serial.print("Average Wind (Knots): "); Serial.println(avg_wind);
     Serial.print("Maximum Wind (Knots): "); Serial.println(max_wind);
